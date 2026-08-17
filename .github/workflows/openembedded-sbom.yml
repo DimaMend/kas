@@ -1,0 +1,95 @@
+name: Build OpenEmbedded SPDX SBOM
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build-sbom:
+    name: Build core-image-minimal and generate SBOM
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # OpenEmbedded builds need considerably more space than the default
+      # free space available on a GitHub-hosted runner.
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h
+
+      # Keep the upstream example unchanged in Git. The workflow changes its
+      # target and enables SPDX only in the ephemeral Actions checkout.
+      - name: Enable image SBOM generation
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          config = Path("examples/openembedded.yml")
+          contents = config.read_text()
+
+          old_target = "target: zlib-native"
+          new_target = "target: core-image-minimal"
+
+          if old_target not in contents:
+              raise SystemExit(
+                  f"Expected '{old_target}' in {config}; "
+                  "the upstream example may have changed."
+              )
+
+          contents = contents.replace(old_target, new_target, 1)
+
+          contents += """
+          local_conf_header:
+            sbom: |
+              INHERIT += "create-spdx"
+              SPDX_PRETTY = "1"
+              INHERIT += "rm_work"
+          """
+
+          config.write_text(contents)
+          PY
+
+          echo "Effective kas configuration:"
+          cat examples/openembedded.yml
+
+      - name: Build image and SPDX SBOM
+        run: |
+          ./kas-container build examples/openembedded.yml
+
+      - name: Locate generated SBOM
+        run: |
+          echo "Generated image SBOM files:"
+          find build/tmp/deploy/images/qemux86-64 \
+            -maxdepth 1 \
+            -type f \
+            -name "*.spdx*" \
+            -print
+
+          test -n "$(
+            find build/tmp/deploy/images/qemux86-64 \
+              -maxdepth 1 \
+              -type f \
+              -name "*.spdx.json" \
+              -print \
+              -quit
+          )"
+
+      - name: Upload SPDX SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-image-minimal-spdx-sbom
+          path: |
+            build/tmp/deploy/images/qemux86-64/*.spdx.json
+            build/tmp/deploy/images/qemux86-64/*.spdx.index.json
+            build/tmp/deploy/images/qemux86-64/*.spdx.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
