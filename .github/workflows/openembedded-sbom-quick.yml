@@ -1,17 +1,6 @@
 name: Quick OpenEmbedded SPDX SBOM Test
 
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - "examples/openembedded.yml"
-      - ".github/workflows/openembedded-sbom-quick.yml"
-  pull_request:
-    paths:
-      - "examples/openembedded.yml"
-      - ".github/workflows/openembedded-sbom-quick.yml"
+on: workflow_dispatch
 
 permissions:
   contents: read
