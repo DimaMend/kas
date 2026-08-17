@@ -5,19 +5,28 @@ on: workflow_dispatch
 permissions:
   contents: read
 
+concurrency:
+  group: sbom-full-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-sbom:
     name: Build core-image-minimal and generate SBOM
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
+    # kas 5.4 currently uses Debian 13. Its newer system headers conflict
+    # with QEMU 9.0.2 in the Yocto 5.1.1 configuration pinned by this repo.
+    # kas 4.7 provides a compatible build environment for Yocto 5.1.1.
+    env:
+      KAS_CONTAINER_IMAGE: ghcr.io/siemens/kas/kas:4.7
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # OpenEmbedded builds need considerably more space than the default
-      # free space available on a GitHub-hosted runner.
       - name: Free build space
+        shell: bash
         run: |
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /usr/share/dotnet
@@ -25,71 +34,155 @@ jobs:
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           df -h
 
-      # Keep the upstream example unchanged in Git. The workflow changes its
-      # target and enables SPDX only in the ephemeral Actions checkout.
-      - name: Enable image SBOM generation
+      - name: Create image SBOM kas configuration
+        shell: bash
         run: |
+          mkdir -p ci
+
           python3 - <<'PY'
           from pathlib import Path
 
-          config = Path("examples/openembedded.yml")
-          contents = config.read_text()
+          Path("ci/image-sbom.yml").write_text(
+              """\
+          header:
+            version: 19
 
-          old_target = "target: zlib-native"
-          new_target = "target: core-image-minimal"
+          target: core-image-minimal
 
-          if old_target not in contents:
-              raise SystemExit(
-                  f"Expected '{old_target}' in {config}; "
-                  "the upstream example may have changed."
-              )
-
-          contents = contents.replace(old_target, new_target, 1)
-
-          contents += """
           local_conf_header:
             sbom: |
-              INHERIT += "create-spdx"
+              INHERIT:remove = "create-spdx"
+              INHERIT:remove = "create-spdx-3.0"
+              INHERIT += "create-spdx-2.2"
               SPDX_PRETTY = "1"
               INHERIT += "rm_work"
+              BB_NUMBER_THREADS = "2"
+              PARALLEL_MAKE = "-j 2"
           """
-
-          config.write_text(contents)
+          )
           PY
 
           echo "Effective kas configuration:"
-          cat examples/openembedded.yml
+          ./kas-container dump \
+            examples/openembedded.yml:ci/image-sbom.yml
+
+      - name: Confirm compatible kas container
+        shell: bash
+        run: |
+          echo "Using ${KAS_CONTAINER_IMAGE}"
+          docker pull "${KAS_CONTAINER_IMAGE}"
 
       - name: Build image and SPDX SBOM
+        shell: bash
         run: |
-          ./kas-container build examples/openembedded.yml
+          ./kas-container build \
+            examples/openembedded.yml:ci/image-sbom.yml
 
-      - name: Locate generated SBOM
+      - name: Locate and verify generated SBOM
+        shell: bash
         run: |
-          echo "Generated image SBOM files:"
-          find build/tmp/deploy/images/qemux86-64 \
-            -maxdepth 1 \
-            -type f \
-            -name "*.spdx*" \
-            -print
+          set -euo pipefail
 
-          test -n "$(
-            find build/tmp/deploy/images/qemux86-64 \
+          deploy_dir="build/tmp/deploy/images/qemux86-64"
+
+          if [ ! -d "${deploy_dir}" ]; then
+            echo "Missing image deployment directory: ${deploy_dir}"
+            exit 1
+          fi
+
+          mapfile -t sbom_files < <(
+            find "${deploy_dir}" \
               -maxdepth 1 \
               -type f \
-              -name "*.spdx.json" \
-              -print \
-              -quit
-          )"
+              -name "core-image-minimal*.spdx*" \
+              -print
+          )
+
+          if [ "${#sbom_files[@]}" -eq 0 ]; then
+            echo "No core-image-minimal SPDX files were generated."
+            exit 1
+          fi
+
+          printf 'Generated SBOM: %s\n' "${sbom_files[@]}"
+
+          if ! printf '%s\n' "${sbom_files[@]}" |
+               grep -qE '\.spdx\.json$'; then
+            echo "The top-level SPDX JSON document is missing."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          deploy_dir = Path("build/tmp/deploy/images/qemux86-64")
+          candidates = sorted(deploy_dir.glob("core-image-minimal*.spdx.json"))
+
+          # The index file is not the top-level SPDX document.
+          candidates = [
+              path for path in candidates
+              if not path.name.endswith(".spdx.index.json")
+          ]
+
+          if not candidates:
+              raise SystemExit("No top-level image SPDX JSON document found")
+
+          valid = []
+          wrong = []
+
+          for path in candidates:
+              document = json.loads(path.read_text(encoding="utf-8"))
+              version = document.get("spdxVersion")
+
+              if version == "SPDX-2.2":
+                  valid.append(path)
+              else:
+                  wrong.append((path, version))
+
+          if wrong:
+              details = "\n".join(
+                  f"  {path}: {version!r}" for path, version in wrong
+              )
+              raise SystemExit(
+                  "Generated image SBOM is not SPDX 2.2:\n" + details
+              )
+
+          if not valid:
+              raise SystemExit("No SPDX 2.2 image SBOM was generated")
+
+          for path in valid:
+              print(f"Verified SPDX 2.2 image SBOM: {path}")
+          PY
+
+      # Stage only top-level image deliverables. OpenEmbedded's internal SPDX
+      # indexes can contain ':' in path names, which GitHub artifacts cannot
+      # extract on Windows.
+      - name: Stage portable SBOM artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          deploy_dir="build/tmp/deploy/images/qemux86-64"
+          artifact_dir="artifact/core-image-minimal-sbom"
+
+          mkdir -p "${artifact_dir}"
+
+          find "${deploy_dir}" \
+            -maxdepth 1 \
+            -type f \
+            -name "core-image-minimal*.spdx*" \
+            -exec cp -v {} "${artifact_dir}/" \;
+
+          test -n "$(find "${artifact_dir}" -type f -print -quit)"
+
+          echo "Portable artifact contents:"
+          find "${artifact_dir}" -type f -print
 
       - name: Upload SPDX SBOM
         uses: actions/upload-artifact@v4
         with:
           name: core-image-minimal-spdx-sbom
-          path: |
-            build/tmp/deploy/images/qemux86-64/*.spdx.json
-            build/tmp/deploy/images/qemux86-64/*.spdx.index.json
-            build/tmp/deploy/images/qemux86-64/*.spdx.tar.zst
+          path: artifact/core-image-minimal-sbom/
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
