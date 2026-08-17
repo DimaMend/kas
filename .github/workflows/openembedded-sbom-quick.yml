@@ -1,0 +1,104 @@
+name: Quick OpenEmbedded SPDX SBOM Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "examples/openembedded.yml"
+      - ".github/workflows/openembedded-sbom-quick.yml"
+  pull_request:
+    paths:
+      - "examples/openembedded.yml"
+      - ".github/workflows/openembedded-sbom-quick.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openembedded-sbom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  recipe-sbom:
+    name: Generate zlib-native recipe SBOM
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Creates an additional kas configuration without modifying the
+      # repository's upstream OpenEmbedded example.
+      - name: Create SBOM kas configuration
+        shell: bash
+        run: |
+          mkdir -p ci
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          Path("ci/sbom.yml").write_text(
+              """\
+          header:
+            version: 19
+
+          local_conf_header:
+            sbom: |
+              INHERIT += "create-spdx"
+              SPDX_PRETTY = "1"
+          """
+          )
+          PY
+
+          cat ci/sbom.yml
+
+      - name: Generate zlib-native SPDX SBOM
+        shell: bash
+        run: |
+          ./kas-container shell \
+            examples/openembedded.yml:ci/sbom.yml \
+            -c '
+              set -eu
+
+              if bitbake zlib-native -c listtasks |
+                   grep -q "do_create_recipe_sbom"; then
+                echo "Using create_recipe_sbom task"
+                bitbake zlib-native -c create_recipe_sbom
+              else
+                echo "Using create_spdx task for the pinned Yocto 5.1 release"
+                bitbake zlib-native -c create_spdx
+              fi
+            '
+
+      - name: Verify generated SPDX files
+        shell: bash
+        run: |
+          test -d build/tmp/deploy/spdx
+
+          echo "Generated SPDX files:"
+          find build/tmp/deploy/spdx \
+            -type f \
+            \( -name "*.spdx.json" -o -name "*.spdx.zst" \) \
+            -print
+
+          test -n "$(
+            find build/tmp/deploy/spdx \
+              -type f \
+              -name "*.spdx.json" \
+              -print \
+              -quit
+          )"
+
+      - name: Upload SPDX SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: zlib-native-spdx-sbom
+          path: |
+            build/tmp/deploy/spdx/**/*.spdx.json
+            build/tmp/deploy/spdx/**/*.spdx.zst
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 6
