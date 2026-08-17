@@ -19,8 +19,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # This overlay preserves examples/openembedded.yml and changes only
-      # the effective configuration used by this CI build.
+      # Preserve the upstream examples/openembedded.yml file by applying
+      # the SPDX 2.2 settings through a separate kas configuration overlay.
       - name: Create SPDX 2.2 kas configuration
         shell: bash
         run: |
@@ -71,11 +71,17 @@ jobs:
                   f"SPDX deployment directory was not created: {deploy_dir}"
               )
 
-          json_files = sorted(deploy_dir.rglob("*.spdx.json"))
+          # Exclude OpenEmbedded's by-hash index. Its directory names can
+          # contain colons and cannot be extracted on Windows.
+          json_files = sorted(
+              path
+              for path in deploy_dir.rglob("*.spdx.json")
+              if "by-hash" not in path.parts
+          )
 
           if not json_files:
               raise SystemExit(
-                  f"No .spdx.json files were found under {deploy_dir}"
+                  f"No portable SPDX JSON files were found under {deploy_dir}"
               )
 
           spdx_22_files = []
@@ -94,7 +100,7 @@ jobs:
               else:
                   wrong_version_files.append((path, version))
 
-          print("Generated SPDX 2.2 documents:")
+          print("Generated portable SPDX 2.2 documents:")
 
           for path in spdx_22_files:
               print(f"  {path}")
@@ -106,7 +112,7 @@ jobs:
                   print(f"  {path}: {version!r}")
 
               raise SystemExit(
-                  "The artifact contains documents that are not SPDX 2.2"
+                  "The output contains documents that are not SPDX 2.2"
               )
 
           if not spdx_22_files:
@@ -130,11 +136,59 @@ jobs:
               print(f"  {path}")
           PY
 
+      # GitHub artifacts must be extractable on Windows. OpenEmbedded's
+      # by-hash paths contain colons, so copy only portable documents into
+      # a clean staging directory before uploading.
+      - name: Stage portable SPDX 2.2 artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source_dir="build/tmp/deploy/spdx"
+          artifact_dir="artifact/spdx-2.2"
+
+          mkdir -p "${artifact_dir}"
+
+          mapfile -t recipe_documents < <(
+            find "${source_dir}" \
+              -type f \
+              -path "*/recipes/*zlib-native*.spdx.json" \
+              ! -path "*/by-hash/*" \
+              -print
+          )
+
+          if [ "${#recipe_documents[@]}" -eq 0 ]; then
+            echo "No portable zlib-native SPDX document was found."
+            exit 1
+          fi
+
+          for source_file in "${recipe_documents[@]}"; do
+            destination="${artifact_dir}/$(basename "${source_file}")"
+            cp "${source_file}" "${destination}"
+            echo "Staged: ${destination}"
+          done
+
+          # Include BitBake build provenance when it is generated.
+          while IFS= read -r source_file; do
+            destination="${artifact_dir}/$(basename "${source_file}")"
+            cp "${source_file}" "${destination}"
+            echo "Staged: ${destination}"
+          done < <(
+            find "${source_dir}" \
+              -type f \
+              -name "bitbake.spdx.json" \
+              ! -path "*/by-hash/*" \
+              -print
+          )
+
+          echo "Portable artifact contents:"
+          find "${artifact_dir}" -type f -print
+
       - name: Upload SPDX 2.2 SBOM
         uses: actions/upload-artifact@v4
         with:
           name: zlib-native-spdx-2.2-sbom
-          path: build/tmp/deploy/spdx/
+          path: artifact/spdx-2.2/
           if-no-files-found: error
           retention-days: 14
           compression-level: 6
