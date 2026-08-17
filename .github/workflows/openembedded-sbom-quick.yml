@@ -1,4 +1,4 @@
-name: Quick OpenEmbedded SPDX SBOM Test
+name: Quick OpenEmbedded SPDX 2.2 SBOM Test
 
 on: workflow_dispatch
 
@@ -6,12 +6,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: openembedded-sbom-${{ github.ref }}
+  group: sbom-2-2-quick-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   recipe-sbom:
-    name: Generate zlib-native recipe SBOM
+    name: Generate zlib-native SPDX 2.2 SBOM
     runs-on: ubuntu-22.04
     timeout-minutes: 120
 
@@ -19,9 +19,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # Creates an additional kas configuration without modifying the
-      # repository's upstream OpenEmbedded example.
-      - name: Create SBOM kas configuration
+      # This overlay preserves examples/openembedded.yml and changes only
+      # the effective configuration used by this CI build.
+      - name: Create SPDX 2.2 kas configuration
         shell: bash
         run: |
           mkdir -p ci
@@ -29,65 +29,112 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          Path("ci/sbom.yml").write_text(
+          Path("ci/sbom-2.2.yml").write_text(
               """\
           header:
             version: 19
 
           local_conf_header:
-            sbom: |
-              INHERIT += "create-spdx"
+            sbom-2-2: |
+              INHERIT:remove = "create-spdx"
+              INHERIT:remove = "create-spdx-3.0"
+              INHERIT += "create-spdx-2.2"
               SPDX_PRETTY = "1"
           """
           )
           PY
 
-          cat ci/sbom.yml
+          echo "SPDX 2.2 kas overlay:"
+          cat ci/sbom-2.2.yml
 
-      - name: Generate zlib-native SPDX SBOM
+      - name: Generate zlib-native SPDX 2.2 SBOM
         shell: bash
         run: |
           ./kas-container shell \
-            examples/openembedded.yml:ci/sbom.yml \
+            examples/openembedded.yml:ci/sbom-2.2.yml \
             -c '
               set -eu
-
-              if bitbake zlib-native -c listtasks |
-                   grep -q "do_create_recipe_sbom"; then
-                echo "Using create_recipe_sbom task"
-                bitbake zlib-native -c create_recipe_sbom
-              else
-                echo "Using create_spdx task for the pinned Yocto 5.1 release"
-                bitbake zlib-native -c create_spdx
-              fi
+              bitbake zlib-native -c create_spdx
             '
 
-      - name: Verify generated SPDX files
+      - name: Verify SPDX 2.2 output
         shell: bash
         run: |
-          test -d build/tmp/deploy/spdx
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
 
-          echo "Generated SPDX files:"
-          find build/tmp/deploy/spdx \
-            -type f \
-            \( -name "*.spdx.json" -o -name "*.spdx.zst" \) \
-            -print
+          deploy_dir = Path("build/tmp/deploy/spdx")
 
-          test -n "$(
-            find build/tmp/deploy/spdx \
-              -type f \
-              -name "*.spdx.json" \
-              -print \
-              -quit
-          )"
+          if not deploy_dir.is_dir():
+              raise SystemExit(
+                  f"SPDX deployment directory was not created: {deploy_dir}"
+              )
 
-      - name: Upload SPDX SBOM
+          json_files = sorted(deploy_dir.rglob("*.spdx.json"))
+
+          if not json_files:
+              raise SystemExit(
+                  f"No .spdx.json files were found under {deploy_dir}"
+              )
+
+          spdx_22_files = []
+          wrong_version_files = []
+
+          for path in json_files:
+              try:
+                  document = json.loads(path.read_text(encoding="utf-8"))
+              except Exception as error:
+                  raise SystemExit(f"Cannot parse {path}: {error}")
+
+              version = document.get("spdxVersion")
+
+              if version == "SPDX-2.2":
+                  spdx_22_files.append(path)
+              else:
+                  wrong_version_files.append((path, version))
+
+          print("Generated SPDX 2.2 documents:")
+
+          for path in spdx_22_files:
+              print(f"  {path}")
+
+          if wrong_version_files:
+              print("\nUnexpected SPDX documents:")
+
+              for path, version in wrong_version_files:
+                  print(f"  {path}: {version!r}")
+
+              raise SystemExit(
+                  "The artifact contains documents that are not SPDX 2.2"
+              )
+
+          if not spdx_22_files:
+              raise SystemExit("No SPDX 2.2 documents were generated")
+
+          zlib_documents = [
+              path
+              for path in spdx_22_files
+              if "zlib-native" in path.name
+          ]
+
+          if not zlib_documents:
+              raise SystemExit(
+                  "SPDX 2.2 documents exist, but no zlib-native "
+                  "recipe document was found"
+              )
+
+          print("\nzlib-native SPDX 2.2 document:")
+
+          for path in zlib_documents:
+              print(f"  {path}")
+          PY
+
+      - name: Upload SPDX 2.2 SBOM
         uses: actions/upload-artifact@v4
         with:
-          name: zlib-native-spdx-sbom
-          path: |
-            build/tmp/deploy/spdx/**/*.spdx.json
-            build/tmp/deploy/spdx/**/*.spdx.zst
+          name: zlib-native-spdx-2.2-sbom
+          path: build/tmp/deploy/spdx/
           if-no-files-found: error
           retention-days: 14
           compression-level: 6
